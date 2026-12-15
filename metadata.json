@@ -1,0 +1,6 @@
+{
+  "name": "Suncrown Valley",
+  "description": "A bright, easy-to-play 3D third-person exploration and companion adventure across a sunlit low-poly island with 7 reactive AI characters.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
