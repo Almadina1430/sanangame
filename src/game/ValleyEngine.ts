@@ -306,13 +306,13 @@ export class ValleyEngine {
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.84;
     this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2),
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.35),
     );
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -421,7 +421,7 @@ export class ValleyEngine {
     const sun = new THREE.DirectionalLight(0xfff0c8, 1.45);
     sun.position.set(38, 54, 30);
     sun.castShadow = !this.isSoftwareGl;
-    sun.shadow.mapSize.set(1024, 1024);
+    sun.shadow.mapSize.set(512, 512);
     const d = 58;
     sun.shadow.camera.left = -d;
     sun.shadow.camera.right = d;
@@ -441,7 +441,7 @@ export class ValleyEngine {
   private buildWorld(): void {
     // 1. Sculpted vertex-colored Valley Island Terrain with meadow bump relief
     const size = WORLD_RADIUS * 2.15;
-    const segs = 112;
+    const segs = 80;
     const geo = new THREE.PlaneGeometry(size, size, segs, segs);
     geo.rotateX(-Math.PI / 2);
 
