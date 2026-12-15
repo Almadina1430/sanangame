@@ -32,6 +32,7 @@ export default function App() {
   const [showGamesHub, setShowGamesHub] = useState(false);
   const [showMultiplayer, setShowMultiplayer] = useState(false);
   const [liveAiAvailable, setLiveAiAvailable] = useState<boolean | null>(null);
+  const [multiplayerAvailable, setMultiplayerAvailable] = useState<boolean | null>(null);
 
   const [playerName, setPlayerName] = useState(() => {
     if (typeof window === 'undefined') return 'Explorer';
@@ -55,8 +56,14 @@ export default function App() {
   useEffect(() => {
     fetch('/api/health')
       .then((r) => r.json())
-      .then((d) => setLiveAiAvailable(Boolean(d?.liveAiAvailable)))
-      .catch(() => setLiveAiAvailable(false));
+      .then((d) => {
+        setLiveAiAvailable(Boolean(d?.liveAiAvailable));
+        setMultiplayerAvailable(Boolean(d?.multiplayerAvailable));
+      })
+      .catch(() => {
+        setLiveAiAvailable(false);
+        setMultiplayerAvailable(false);
+      });
   }, []);
 
   useEffect(() => {
@@ -221,6 +228,7 @@ export default function App() {
           hud={hud}
           playerName={playerName}
           roomCode={roomCode}
+          multiplayerAvailable={multiplayerAvailable}
           accessory={accessory}
           onChangePlayerName={setPlayerName}
           onChangeRoomCode={setRoomCode}
