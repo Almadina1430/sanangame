@@ -50,7 +50,17 @@ async function startServer() {
       process.env.GEMINI_API_KEY?.trim() &&
         process.env.GEMINI_API_KEY?.trim() !== 'MY_GEMINI_API_KEY',
     );
-    res.json({ ok: true, liveAiAvailable: hasGeminiKey, multiplayer: true });
+    const hasSupabaseConfig = Boolean(
+      process.env.VITE_SUPABASE_URL?.trim() &&
+        (process.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
+          process.env.VITE_SUPABASE_ANON_KEY?.trim()),
+    );
+    res.json({
+      ok: true,
+      liveAiAvailable: hasGeminiKey,
+      multiplayer: hasSupabaseConfig,
+      multiplayerAvailable: hasSupabaseConfig,
+    });
   });
 
   app.get('/api/rooms', (_req, res) => {
