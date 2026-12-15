@@ -140,6 +140,7 @@ export class MultiplayerClient {
 
     const channel = client.channel(`suncrown:room:${this.roomCode}`, {
       config: {
+        private: false,
         broadcast: { self: false },
         presence: { key: this.localPlayerId },
       },
