@@ -258,6 +258,11 @@ export class ValleyEngine {
   private lastTime = performance.now();
   private hudSyncTimer = 0;
   private resizeObserver: ResizeObserver;
+  private basePixelRatio = 1;
+  private renderScale = 1;
+  private qualityCheckElapsed = 0;
+  private slowFrameSamples = 0;
+  private fastFrameSamples = 0;
 
   constructor(container: HTMLElement, callbacks: EngineCallbacks) {
     this.container = container;
@@ -311,11 +316,12 @@ export class ValleyEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.84;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.35),
-    );
+    this.basePixelRatio = this.isSoftwareGl
+      ? 0.8
+      : Math.min(window.devicePixelRatio || 1, 1.1);
+    this.renderer.setPixelRatio(this.basePixelRatio);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.setSize(
       container.clientWidth || window.innerWidth,
       container.clientHeight || window.innerHeight,
@@ -764,7 +770,9 @@ export class ValleyEngine {
       roughness: 0.9,
     });
     const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, treePositions.length);
-    trunkInst.castShadow = !this.isSoftwareGl;
+    // Foliage shadows are expensive and add little gameplay value.
+    // Keep the main sun shadow for characters and landmarks instead.
+    trunkInst.castShadow = false;
 
     const cone1Geo = new THREE.ConeGeometry(1.7, 2.5, 8);
     cone1Geo.translate(0, 2.75, 0);
@@ -777,8 +785,8 @@ export class ValleyEngine {
     const cone1Inst = new THREE.InstancedMesh(cone1Geo, leafMat, treePositions.length);
     const cone2Inst = new THREE.InstancedMesh(cone2Geo, leafMat, treePositions.length);
     const cone3Inst = new THREE.InstancedMesh(cone3Geo, leafMat, treePositions.length);
-    cone1Inst.castShadow = !this.isSoftwareGl;
-    cone2Inst.castShadow = !this.isSoftwareGl;
+    cone1Inst.castShadow = false;
+    cone2Inst.castShadow = false;
 
     treePositions.forEach((tp, idx) => {
       const y = groundHeightAt(tp.x, tp.z);
@@ -1119,7 +1127,8 @@ export class ValleyEngine {
     speed = 5,
   ): void {
     for (let i = 0; i < count; i++) {
-      const slot = this.particles[this.particleCursor];
+      const particleIndex = this.particleCursor;
+      const slot = this.particles[particleIndex];
       this.particleCursor = (this.particleCursor + 1) % MAX_PARTICLES;
       const a = Math.random() * Math.PI * 2;
       const up = 2 + Math.random() * speed;
@@ -1135,6 +1144,10 @@ export class ValleyEngine {
       slot.life = slot.maxLife;
       slot.scale = 0.8 + Math.random() * 0.9;
       slot.color.setHex(colorHex);
+      this.particleMesh.setColorAt(particleIndex, slot.color);
+    }
+    if (this.particleMesh.instanceColor) {
+      this.particleMesh.instanceColor.needsUpdate = true;
     }
   }
 
@@ -1636,37 +1649,36 @@ export class ValleyEngine {
 
   private scheduleNextFrame(): void {
     if (this.disposed) return;
-    if (this.isSoftwareGl) {
-      this.afterDraw(() => this.tick());
-    } else {
-      this.frameId = requestAnimationFrame(() => this.tick());
-    }
+    // Never wait on a GPU fence between frames. The old software-renderer
+    // path inserted a 140 ms delay, limiting motion to roughly 7 FPS.
+    this.frameId = requestAnimationFrame(() => this.tick());
   }
 
-  private afterDraw(cb: () => void): void {
-    const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    if (!gl || typeof gl.fenceSync !== 'function') {
-      this.frameId = window.setTimeout(cb, 140);
-      return;
+  private updateRenderQuality(frameSeconds: number): void {
+    this.qualityCheckElapsed += Math.min(frameSeconds, 0.1);
+    if (frameSeconds > 0.034) this.slowFrameSamples++;
+    else if (frameSeconds < 0.019) this.fastFrameSamples++;
+
+    if (this.qualityCheckElapsed < 2.5) return;
+
+    let nextScale = this.renderScale;
+    if (this.slowFrameSamples >= 35) {
+      nextScale = Math.max(0.65, this.renderScale - 0.1);
+    } else if (this.fastFrameSamples >= 110) {
+      nextScale = Math.min(1, this.renderScale + 0.05);
     }
-    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-    gl.flush();
-    let attempts = 0;
-    const poll = () => {
-      if (this.disposed) {
-        if (sync) gl.deleteSync(sync);
-        return;
-      }
-      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
-      if (state === gl.UNSIGNALED && attempts < 300) {
-        attempts++;
-        this.frameId = window.setTimeout(poll, 16);
-      } else {
-        if (sync) gl.deleteSync(sync);
-        this.frameId = window.setTimeout(cb, 140);
-      }
-    };
-    this.frameId = window.setTimeout(poll, 16);
+
+    if (nextScale !== this.renderScale) {
+      this.renderScale = nextScale;
+      const width = this.container.clientWidth || window.innerWidth;
+      const height = this.container.clientHeight || window.innerHeight;
+      this.renderer.setPixelRatio(this.basePixelRatio * this.renderScale);
+      this.renderer.setSize(width, height, false);
+    }
+
+    this.qualityCheckElapsed = 0;
+    this.slowFrameSamples = 0;
+    this.fastFrameSamples = 0;
   }
 
   private tick(): void {
@@ -1676,6 +1688,7 @@ export class ValleyEngine {
     const rawDt = (now - this.lastTime) / 1000;
     this.lastTime = now;
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+    this.updateRenderQuality(rawDt);
     const t = now * 0.001;
 
     if (this.state.phase === 'title') {
@@ -2421,13 +2434,9 @@ export class ValleyEngine {
       _scale.set(s, s, s);
       _mat4.compose(_vec3A, _quat, _scale);
       this.particleMesh.setMatrixAt(i, _mat4);
-      this.particleMesh.setColorAt(i, slot.color);
     }
     if (anyChanged) {
       this.particleMesh.instanceMatrix.needsUpdate = true;
-      if (this.particleMesh.instanceColor) {
-        this.particleMesh.instanceColor.needsUpdate = true;
-      }
     }
   }
 
