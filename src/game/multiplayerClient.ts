@@ -1,3 +1,4 @@
+import { createClient, type RealtimeChannel } from '@supabase/supabase-js';
 import {
   MiniGameId,
   MultiplayerChatMessage,
@@ -18,19 +19,76 @@ export interface MultiplayerClientCallbacks {
   }) => void;
 }
 
+type PresencePayload = {
+  player?: RemotePlayerState;
+  collectedCrystals?: string[];
+  litBeacons?: number[];
+};
+
+const PLAYER_PALETTE = [
+  { colorHex: 0x0284c7, accentColor: '#38bdf8' },
+  { colorHex: 0x10b981, accentColor: '#34d399' },
+  { colorHex: 0xf59e0b, accentColor: '#fbbf24' },
+  { colorHex: 0xec4899, accentColor: '#f472b6' },
+  { colorHex: 0x8b5cf6, accentColor: '#a78bfa' },
+  { colorHex: 0xef4444, accentColor: '#f87171' },
+];
+
+let cachedSupabase: ReturnType<typeof createClient> | null = null;
+
+function getSupabaseClient(): ReturnType<typeof createClient> | null {
+  const url = import.meta.env.VITE_SUPABASE_URL?.trim();
+  const key = (
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+
+  if (!url || !key) return null;
+  if (cachedSupabase) return cachedSupabase;
+
+  try {
+    cachedSupabase = createClient(url, key, {
+      realtime: { params: { eventsPerSecond: 30 } },
+    });
+    return cachedSupabase;
+  } catch (error) {
+    console.error('Supabase multiplayer could not start:', error);
+    return null;
+  }
+}
+
+function createId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `p_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function paletteFor(id: string) {
+  let hash = 0;
+  for (let i = 0; i < id.length; i += 1) {
+    hash = (hash * 31 + id.charCodeAt(i)) | 0;
+  }
+  return PLAYER_PALETTE[Math.abs(hash) % PLAYER_PALETTE.length];
+}
+
 export class MultiplayerClient {
-  private ws: WebSocket | null = null;
   private callbacks: MultiplayerClientCallbacks;
+  private channel: RealtimeChannel | null = null;
   private status: MultiplayerSnapshot['status'] = 'offline';
   private roomCode = 'SUN01';
   private localPlayerId: string | null = null;
   private localPlayerName = 'Explorer';
   private localAccessory: PlayerAccessory = 'heroPack';
+  private localPlayer: RemotePlayerState | null = null;
   private players: Map<string, RemotePlayerState> = new Map();
   private chatMessages: MultiplayerChatMessage[] = [];
-  private reconnectTimer = 0;
+  private collectedCrystals = new Set<string>();
+  private litBeacons = new Set<number>();
   private intentionalClose = false;
   private lastSendTime = 0;
+  private lastPresenceTime = 0;
 
   constructor(callbacks: MultiplayerClientCallbacks) {
     this.callbacks = callbacks;
@@ -45,224 +103,241 @@ export class MultiplayerClient {
     z: number;
     yaw: number;
   }): void {
+    this.disconnect();
     this.intentionalClose = false;
-    this.roomCode = options.roomCode.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 12) || 'SUN01';
+    this.roomCode =
+      options.roomCode.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 12) || 'SUN01';
     this.localPlayerName = options.playerName.trim().slice(0, 18) || 'Explorer';
     this.localAccessory = options.accessory;
-    this.openSocket(options.x, options.y, options.z, options.yaw);
-  }
+    this.localPlayerId = createId();
 
-  private openSocket(x: number, y: number, z: number, yaw: number): void {
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // ignore
-      }
-      this.ws = null;
-    }
-    if (this.reconnectTimer) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = 0;
+    const palette = paletteFor(this.localPlayerId);
+    this.localPlayer = {
+      id: this.localPlayerId,
+      name: this.localPlayerName,
+      colorHex: palette.colorHex,
+      accentColor: palette.accentColor,
+      accessory: this.localAccessory,
+      x: options.x,
+      y: options.y,
+      z: options.z,
+      yaw: options.yaw,
+      speed: 0,
+      jumping: false,
+      score: 0,
+      crystals: 0,
+    };
+
+    const client = getSupabaseClient();
+    if (!client) {
+      this.status = 'offline';
+      this.emitSnapshot();
+      return;
     }
 
     this.status = 'connecting';
     this.emitSnapshot();
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws`;
-    const ws = new WebSocket(wsUrl);
-    this.ws = ws;
+    const channel = client.channel(`suncrown:room:${this.roomCode}`, {
+      config: {
+        broadcast: { self: false },
+        presence: { key: this.localPlayerId },
+      },
+    });
+    this.channel = channel;
 
-    ws.onopen = () => {
-      this.sendRaw({
-        type: 'join',
-        roomCode: this.roomCode,
-        name: this.localPlayerName,
-        accessory: this.localAccessory,
-        x,
-        y,
-        z,
-        yaw,
-      });
-    };
+    channel.on('broadcast', { event: 'game' }, ({ payload }) => {
+      this.handleMessage(payload);
+    });
 
-    ws.onmessage = (evt) => {
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(String(evt.data));
-      } catch {
-        return;
-      }
+    channel.on('presence', { event: 'sync' }, () => {
+      this.syncPresence();
+    });
 
-      if (msg.type === 'init') {
+    channel.subscribe(async (state) => {
+      if (this.channel !== channel || this.intentionalClose) return;
+
+      if (state === 'SUBSCRIBED') {
         this.status = 'connected';
-        this.localPlayerId = String(msg.playerId ?? '');
-        this.roomCode = String(msg.roomCode ?? this.roomCode);
-        this.players.clear();
-        const incoming = Array.isArray(msg.players) ? (msg.players as RemotePlayerState[]) : [];
-        for (const p of incoming) {
-          this.players.set(p.id, p);
-        }
-        this.chatMessages = Array.isArray(msg.chatHistory)
-          ? (msg.chatHistory as MultiplayerChatMessage[])
-          : [];
-
-        this.callbacks.onInitSync({
-          collectedCrystals: Array.isArray(msg.collectedCrystals)
-            ? (msg.collectedCrystals as string[])
-            : [],
-          litBeacons: Array.isArray(msg.litBeacons)
-            ? (msg.litBeacons as number[])
-            : [],
-        });
+        await this.trackPresence();
+        this.syncPresence();
         this.emitSnapshot();
-        return;
-      }
-
-      if (msg.type === 'player:joined') {
-        const p = msg.player as RemotePlayerState | undefined;
-        if (p && !this.players.has(p.id)) {
-          this.players.set(p.id, p);
-          this.emitSnapshot();
-        }
-        return;
-      }
-
-      if (msg.type === 'player:left') {
-        const id = String(msg.playerId ?? '');
-        if (this.players.delete(id)) {
-          this.emitSnapshot();
-        }
-        return;
-      }
-
-      if (msg.type === 'player:moved') {
-        const id = String(msg.playerId ?? '');
-        if (!id || id === this.localPlayerId) return;
-        const p = this.players.get(id);
-        if (p) {
-          p.x = Number(msg.x ?? p.x);
-          p.y = Number(msg.y ?? p.y);
-          p.z = Number(msg.z ?? p.z);
-          p.yaw = Number(msg.yaw ?? p.yaw);
-          p.speed = Number(msg.speed ?? 0);
-          p.jumping = Boolean(msg.jumping);
-          if (typeof msg.score === 'number') p.score = msg.score;
-          if (typeof msg.crystals === 'number') p.crystals = msg.crystals;
-        }
-        return;
-      }
-
-      if (msg.type === 'player:emote') {
-        const id = String(msg.playerId ?? '');
-        const p = this.players.get(id);
-        if (p) {
-          p.emote = String(msg.emote ?? 'Wave!');
-          p.emoteTimer = 3.2;
-          this.emitSnapshot();
-        }
-        return;
-      }
-
-      if (msg.type === 'crystal:collected') {
-        const crystalId = String(msg.crystalId ?? '');
-        const playerId = String(msg.playerId ?? '');
-        const p = this.players.get(playerId);
-        if (p) {
-          if (typeof msg.crystals === 'number') p.crystals = msg.crystals;
-          if (typeof msg.score === 'number') p.score = msg.score;
-        }
-        if (crystalId && playerId !== this.localPlayerId) {
-          this.callbacks.onCrystalCollectedRemote(crystalId, p?.name ?? 'Teammate');
-        }
+      } else if (state === 'CHANNEL_ERROR' || state === 'TIMED_OUT') {
+        this.status = 'reconnecting';
         this.emitSnapshot();
-        return;
-      }
-
-      if (msg.type === 'beacon:lit') {
-        const beaconId = Number(msg.beaconId);
-        const playerId = String(msg.playerId ?? '');
-        const p = this.players.get(playerId);
-        if (p && typeof msg.score === 'number') {
-          p.score = msg.score;
-        }
-        if (Number.isInteger(beaconId) && playerId !== this.localPlayerId) {
-          this.callbacks.onBeaconLitRemote(beaconId, p?.name ?? 'Teammate');
-        }
-        this.emitSnapshot();
-        return;
-      }
-
-      if (msg.type === 'chat:message') {
-        const m = msg.message as MultiplayerChatMessage | undefined;
-        if (m && !this.chatMessages.some((existing) => existing.id === m.id)) {
-          this.chatMessages = [...this.chatMessages.slice(-24), m];
-          this.emitSnapshot();
-        }
-        return;
-      }
-
-      if (msg.type === 'minigame:started') {
-        const miniGameId = msg.miniGameId as MiniGameId | undefined;
-        const startedBy = String(msg.startedBy ?? 'Teammate');
-        const starterId = String(msg.starterId ?? '');
-        if (miniGameId && starterId !== this.localPlayerId) {
-          this.callbacks.onMiniGameStartedRemote(miniGameId, startedBy);
-        }
-        return;
-      }
-
-      if (msg.type === 'room:reset') {
-        for (const p of this.players.values()) {
-          p.score = 0;
-          p.crystals = 0;
-        }
-        this.callbacks.onRoomResetRemote();
+      } else if (state === 'CLOSED') {
+        this.status = this.intentionalClose ? 'offline' : 'reconnecting';
         this.emitSnapshot();
       }
+    });
+  }
+
+  private createPresence(): PresencePayload {
+    return {
+      player: this.localPlayer ? { ...this.localPlayer } : undefined,
+      collectedCrystals: Array.from(this.collectedCrystals),
+      litBeacons: Array.from(this.litBeacons),
     };
+  }
 
-    ws.onclose = () => {
-      if (this.intentionalClose) {
-        this.status = 'offline';
-        this.localPlayerId = null;
-        this.players.clear();
-        this.emitSnapshot();
-        return;
+  private async trackPresence(): Promise<void> {
+    if (!this.channel || !this.localPlayer || this.status !== 'connected') return;
+
+    this.lastPresenceTime = performance.now();
+    try {
+      await this.channel.track(this.createPresence());
+    } catch (error) {
+      console.warn('Could not update multiplayer presence:', error);
+    }
+  }
+
+  private syncPresence(): void {
+    if (!this.channel) return;
+
+    const nextPlayers = new Map<string, RemotePlayerState>();
+    const collected = new Set<string>();
+    const beacons = new Set<number>();
+    const state = this.channel.presenceState<PresencePayload>();
+
+    for (const entries of Object.values(state)) {
+      for (const entry of entries) {
+        const player = entry.player;
+        if (player && typeof player.id === 'string') {
+          nextPlayers.set(player.id, { ...player });
+        }
+        for (const crystalId of entry.collectedCrystals ?? []) {
+          if (typeof crystalId === 'string') collected.add(crystalId);
+        }
+        for (const beaconId of entry.litBeacons ?? []) {
+          if (Number.isInteger(beaconId)) beacons.add(beaconId);
+        }
       }
-      this.status = 'reconnecting';
+    }
+
+    this.players = nextPlayers;
+    this.collectedCrystals = collected;
+    this.litBeacons = beacons;
+    this.callbacks.onInitSync({
+      collectedCrystals: Array.from(collected),
+      litBeacons: Array.from(beacons),
+    });
+    this.emitSnapshot();
+  }
+
+  private handleMessage(payload: unknown): void {
+    if (!payload || typeof payload !== 'object') return;
+    const msg = payload as Record<string, unknown>;
+    const type = String(msg.type ?? '');
+
+    if (type === 'player:moved') {
+      const id = String(msg.playerId ?? '');
+      if (!id || id === this.localPlayerId) return;
+      const player = this.players.get(id);
+      if (!player) return;
+
+      player.x = typeof msg.x === 'number' ? msg.x : player.x;
+      player.y = typeof msg.y === 'number' ? msg.y : player.y;
+      player.z = typeof msg.z === 'number' ? msg.z : player.z;
+      player.yaw = typeof msg.yaw === 'number' ? msg.yaw : player.yaw;
+      player.speed = typeof msg.speed === 'number' ? msg.speed : 0;
+      player.jumping = Boolean(msg.jumping);
+      player.score = typeof msg.score === 'number' ? msg.score : player.score;
+      player.crystals = typeof msg.crystals === 'number' ? msg.crystals : player.crystals;
+      return;
+    }
+
+    if (type === 'player:emote') {
+      const id = String(msg.playerId ?? '');
+      const player = this.players.get(id);
+      if (player) {
+        player.emote = String(msg.emote ?? 'Wave!');
+        player.emoteTimer = 3.2;
+        this.emitSnapshot();
+      }
+      return;
+    }
+
+    if (type === 'crystal:collected') {
+      const crystalId = String(msg.crystalId ?? '');
+      const playerId = String(msg.playerId ?? '');
+      if (!crystalId) return;
+
+      this.collectedCrystals.add(crystalId);
+      const player = this.players.get(playerId);
+      if (player) {
+        player.crystals = typeof msg.crystals === 'number' ? msg.crystals : player.crystals + 1;
+        player.score = typeof msg.score === 'number' ? msg.score : player.score + 100;
+      }
+      if (playerId !== this.localPlayerId) {
+        this.callbacks.onCrystalCollectedRemote(crystalId, player?.name ?? 'Teammate');
+      }
+      void this.trackPresence();
       this.emitSnapshot();
-      this.reconnectTimer = window.setTimeout(() => {
-        if (!this.intentionalClose) {
-          this.openSocket(x, y, z, yaw);
-        }
-      }, 2000);
-    };
+      return;
+    }
 
-    ws.onerror = () => {
-      // handled via onclose reconnect
-    };
+    if (type === 'beacon:lit') {
+      const beaconId = Number(msg.beaconId);
+      const playerId = String(msg.playerId ?? '');
+      if (!Number.isInteger(beaconId)) return;
+
+      this.litBeacons.add(beaconId);
+      const player = this.players.get(playerId);
+      if (player && typeof msg.score === 'number') player.score = msg.score;
+      if (playerId !== this.localPlayerId) {
+        this.callbacks.onBeaconLitRemote(beaconId, player?.name ?? 'Teammate');
+      }
+      void this.trackPresence();
+      this.emitSnapshot();
+      return;
+    }
+
+    if (type === 'chat:message') {
+      const message = msg.message as MultiplayerChatMessage | undefined;
+      if (message && !this.chatMessages.some((item) => item.id === message.id)) {
+        this.chatMessages = [...this.chatMessages.slice(-24), message];
+        this.emitSnapshot();
+      }
+      return;
+    }
+
+    if (type === 'minigame:started') {
+      const miniGameId = msg.miniGameId as MiniGameId | undefined;
+      const starterId = String(msg.starterId ?? '');
+      if (miniGameId && starterId !== this.localPlayerId) {
+        const starter = this.players.get(starterId);
+        this.callbacks.onMiniGameStartedRemote(miniGameId, starter?.name ?? 'Teammate');
+      }
+      return;
+    }
+
+    if (type === 'room:reset') {
+      this.collectedCrystals.clear();
+      this.litBeacons.clear();
+      void this.trackPresence();
+      this.callbacks.onRoomResetRemote();
+      this.emitSnapshot();
+    }
   }
 
   public disconnect(): void {
     this.intentionalClose = true;
-    if (this.reconnectTimer) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = 0;
+    const channel = this.channel;
+    this.channel = null;
+    if (channel) {
+      void channel.untrack().catch(() => undefined);
+      void channel.unsubscribe();
     }
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // ignore
-      }
-      this.ws = null;
-    }
+
     this.status = 'offline';
     this.localPlayerId = null;
+    this.localPlayer = null;
     this.players.clear();
     this.chatMessages = [];
+    this.collectedCrystals.clear();
+    this.litBeacons.clear();
+    this.lastSendTime = 0;
+    this.lastPresenceTime = 0;
     this.emitSnapshot();
   }
 
@@ -276,62 +351,98 @@ export class MultiplayerClient {
     score: number;
     crystals: number;
   }): void {
-    if (!this.isConnected()) return;
+    if (!this.isConnected() || !this.localPlayerId || !this.localPlayer) return;
+
     const now = performance.now();
     if (now - this.lastSendTime < 65) return;
     this.lastSendTime = now;
 
-    // Keep local player entry in sync for UI roster
-    if (this.localPlayerId) {
-      const local = this.players.get(this.localPlayerId);
-      if (local) {
-        local.x = payload.x;
-        local.y = payload.y;
-        local.z = payload.z;
-        local.yaw = payload.yaw;
-        local.score = payload.score;
-        local.crystals = payload.crystals;
-      }
-    }
+    Object.assign(this.localPlayer, payload);
+    this.players.set(this.localPlayerId, { ...this.localPlayer });
+    this.sendRaw({ type: 'player:moved', playerId: this.localPlayerId, ...payload });
 
-    this.sendRaw({ type: 'move', ...payload });
+    if (now - this.lastPresenceTime > 2500) {
+      void this.trackPresence();
+    }
   }
 
   public sendCrystalCollect(crystalId: string): void {
-    this.sendRaw({ type: 'crystal:collect', crystalId });
+    if (!crystalId || !this.localPlayerId) return;
+    this.collectedCrystals.add(crystalId);
+    if (this.localPlayer) {
+      this.localPlayer.crystals += 1;
+      this.localPlayer.score += 100;
+      this.players.set(this.localPlayerId, { ...this.localPlayer });
+    }
+    void this.trackPresence();
+    this.sendRaw({
+      type: 'crystal:collected',
+      crystalId,
+      playerId: this.localPlayerId,
+      crystals: this.localPlayer?.crystals ?? 0,
+      score: this.localPlayer?.score ?? 0,
+    });
   }
 
   public sendBeaconLight(beaconId: number): void {
-    this.sendRaw({ type: 'beacon:light', beaconId });
+    if (!Number.isInteger(beaconId) || !this.localPlayerId) return;
+    this.litBeacons.add(beaconId);
+    void this.trackPresence();
+    this.sendRaw({
+      type: 'beacon:lit',
+      beaconId,
+      playerId: this.localPlayerId,
+      score: this.localPlayer?.score ?? 0,
+    });
   }
 
   public sendChat(text: string): void {
-    const cleaned = text.trim();
-    if (cleaned) {
-      this.sendRaw({ type: 'chat', text: cleaned });
-    }
+    const cleaned = text.trim().slice(0, 140);
+    if (!cleaned || !this.localPlayerId || !this.localPlayer) return;
+
+    const message: MultiplayerChatMessage = {
+      id: createId(),
+      senderId: this.localPlayerId,
+      senderName: this.localPlayer.name,
+      accentColor: this.localPlayer.accentColor,
+      text: cleaned,
+      timestamp: Date.now(),
+    };
+    this.chatMessages = [...this.chatMessages.slice(-24), message];
+    this.emitSnapshot();
+    this.sendRaw({ type: 'chat:message', message });
   }
 
   public sendEmote(emote: string): void {
-    this.sendRaw({ type: 'emote', emote });
+    if (!this.localPlayerId) return;
+    this.sendRaw({
+      type: 'player:emote',
+      playerId: this.localPlayerId,
+      emote: emote.slice(0, 24),
+    });
   }
 
   public sendMiniGameStart(miniGameId: MiniGameId): void {
-    this.sendRaw({ type: 'minigame:start', miniGameId });
+    if (!this.localPlayerId) return;
+    this.sendRaw({
+      type: 'minigame:started',
+      miniGameId,
+      starterId: this.localPlayerId,
+      startedBy: this.localPlayerName,
+    });
   }
 
   public sendRoomReset(): void {
+    this.collectedCrystals.clear();
+    this.litBeacons.clear();
+    void this.trackPresence();
     this.sendRaw({ type: 'room:reset' });
   }
 
   public getRemotePlayers(): RemotePlayerState[] {
-    const out: RemotePlayerState[] = [];
-    for (const p of this.players.values()) {
-      if (p.id !== this.localPlayerId) {
-        out.push(p);
-      }
-    }
-    return out;
+    return Array.from(this.players.values()).filter(
+      (player) => player.id !== this.localPlayerId,
+    );
   }
 
   public getSnapshot(): MultiplayerSnapshot {
@@ -347,13 +458,23 @@ export class MultiplayerClient {
   }
 
   public isConnected(): boolean {
-    return this.status === 'connected' && this.ws?.readyState === WebSocket.OPEN;
+    return this.status === 'connected' && this.channel !== null;
   }
 
   private sendRaw(data: Record<string, unknown>): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(data));
-    }
+    if (!this.channel || !this.isConnected()) return;
+    const channel = this.channel;
+    void channel
+      .send({ type: 'broadcast', event: 'game', payload: data })
+      .then((result) => {
+        if (result === 'error' && this.channel === channel) {
+          this.status = 'reconnecting';
+          this.emitSnapshot();
+        }
+      })
+      .catch((error) => {
+        console.warn('Multiplayer message failed:', error);
+      });
   }
 
   private emitSnapshot(): void {
