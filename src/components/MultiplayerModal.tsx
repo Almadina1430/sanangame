@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Send, Users, X } from 'lucide-react';
 import { HudSnapshot, PlayerAccessory } from '../game/types';
 
@@ -7,6 +7,7 @@ interface MultiplayerModalProps {
   playerName: string;
   roomCode: string;
   accessory: PlayerAccessory;
+  multiplayerAvailable: boolean | null;
   onChangePlayerName: (name: string) => void;
   onChangeRoomCode: (code: string) => void;
   onJoinRoom: (roomCode: string, playerName: string) => void;
@@ -16,19 +17,13 @@ interface MultiplayerModalProps {
   onClose: () => void;
 }
 
-interface PublicRoomInfo {
-  code: string;
-  playerCount: number;
-  crystalsCollected: number;
-  beaconsLit: number;
-}
-
 const QUICK_EMOTES = ['Wave!', 'Follow me!', 'Let’s race!', 'Nice!'];
 
 export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   hud,
   playerName,
   roomCode,
+  multiplayerAvailable,
   onChangePlayerName,
   onChangeRoomCode,
   onJoinRoom,
@@ -38,21 +33,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
   onClose,
 }) => {
   const [chatInput, setChatInput] = useState('');
-  const [publicRooms, setPublicRooms] = useState<PublicRoomInfo[]>([]);
   const mp = hud.multiplayer;
-
-  useEffect(() => {
-    fetch('/api/rooms')
-      .then((r) => r.json())
-      .then((data) => {
-        if (Array.isArray(data?.rooms)) {
-          setPublicRooms(data.rooms);
-        }
-      })
-      .catch(() => {
-        // ignore
-      });
-  }, [mp.connected, mp.players.length]);
 
   const handleChatSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,6 +76,17 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
         </div>
 
         <div className="p-5 space-y-4 max-h-[72vh] overflow-y-auto text-sm">
+          {multiplayerAvailable === false && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              Online multiplayer needs your Supabase project URL and publishable key in Vercel.
+              The single-player game works without them.
+            </div>
+          )}
+          {multiplayerAvailable === true && (
+            <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900">
+              Share the same room code with your friends. Everyone who enters that code joins the same live valley.
+            </div>
+          )}
           {/* Connection Form or Active Room Actions */}
           <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -130,7 +122,8 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
               <button
                 type="button"
                 onClick={() => onJoinRoom(roomCode || 'SUN01', playerName || 'Explorer')}
-                className="px-4 py-2 rounded-lg bg-[#0284C7] hover:bg-[#0369A1] text-white font-bold text-xs sm:text-sm cursor-pointer"
+                disabled={multiplayerAvailable === false}
+                className="px-4 py-2 rounded-lg bg-[#0284C7] hover:bg-[#0369A1] text-white font-bold text-xs sm:text-sm cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 {mp.connected ? 'Switch / Rejoin Room' : 'Connect to Room'}
               </button>
@@ -145,28 +138,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
               )}
             </div>
 
-            {publicRooms.length > 0 && (
-              <div className="pt-2 border-t border-slate-100">
-                <div className="text-[11px] font-semibold text-slate-500 mb-1.5">
-                  Active Rooms:
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {publicRooms.map((r) => (
-                    <button
-                      key={r.code}
-                      type="button"
-                      onClick={() => {
-                        onChangeRoomCode(r.code);
-                        onJoinRoom(r.code, playerName || 'Explorer');
-                      }}
-                      className="px-2.5 py-1 rounded-md bg-slate-100 hover:bg-sky-100 text-xs font-mono-num font-semibold text-slate-800 cursor-pointer"
-                    >
-                      {r.code} ({r.playerCount} online)
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
+
           </div>
 
           {/* Connected Players Scoreboard & Emotes */}
